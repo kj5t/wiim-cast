@@ -2,6 +2,9 @@
 # wiim-cast: send PipeWire audio to a WiiM (AirPlay) + optional multiroom slave,
 # to a Sonos (AirPlay), or to all of them.
 # Settings go in ~/.config/wiim-cast.conf; see wiim-cast.conf.example
+#
+# Copyright (C) 2026 Steve Anness
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 MASTER_IP=""           # fallback; the current IP is read from the AirPlay sink name

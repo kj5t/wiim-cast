@@ -113,3 +113,10 @@ The sink you were using before casting is saved in
   is advertising, and make sure your firewall allows mDNS (UDP 5353).
 - **"Master ... unreachable"**: the WiiM's HTTP API didn't answer within 5 seconds.
 - **Second WiiM doesn't join**: check that `SLAVE_IP` is still its address.
+
+## License
+
+Copyright (C) 2026 Steve Anness
+
+Licensed under the GNU General Public License, version 3 or (at your option) any
+later version. See [LICENSE](LICENSE). There is no warranty.
