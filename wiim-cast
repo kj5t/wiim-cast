@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# wiim-cast: send PipeWire audio to a WiiM (AirPlay) + optional multiroom slave,
+# to a Sonos (AirPlay), or to all of them.
+# Settings go in ~/.config/wiim-cast.conf; see wiim-cast.conf.example
+set -euo pipefail
+
+MASTER_IP=""           # fallback; the current IP is read from the AirPlay sink name
+SLAVE_IP=""            # second WiiM to group with the first; empty = no grouping
+SINK_MATCH=""          # start of the WiiM sink name, e.g. "raop_sink.Kitchen."
+SINK_VOLUME=40
+SONOS_MATCH="raop_sink.Sonos-"
+SONOS_VOLUME=20
+DEFAULT_MODE=wiim      # wiim | sonos | all
+COMBINED=wiim_cast_all
+SLAVE_VOLUME=""
+USE_SLAVE=1
+SKIP_STREAMS=""
+[[ -f ~/.config/wiim-cast.conf ]] && source ~/.config/wiim-cast.conf
+[[ -n "$SLAVE_IP" ]] || USE_SLAVE=0
+
+STATE="${XDG_RUNTIME_DIR:-/tmp}/wiim-cast.prev-sink"
+
+api() { curl -sk --max-time 5 "https://$1/httpapi.asp?command=$2"; }
+find_sink() { [[ -n "$1" ]] || return 0; pactl list short sinks | awk -v m="$1" 'index($2,m){print $2; exit}'; }
+wait_sink() {
+  local s="" i
+  for ((i=0; i<15; i++)); do
+    s=$(find_sink "$1"); [[ -n "$s" ]] && { echo "$s"; return 0; }; sleep 1
+  done
+  echo "Sink matching '$1' not found (try: avahi-browse -art)" >&2; return 1
+}
+detect_master() {
+  local s; s=$(find_sink "$SINK_MATCH")
+  if [[ "$s" =~ \.([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then MASTER_IP=${BASH_REMATCH[1]}; fi
+}
+drop_combined() {
+  local id found=0
+  while read -r id; do
+    pactl unload-module "$id" && found=1
+  done < <(pactl list short modules | awk -v n="sink_name=$COMBINED" '$2=="module-combine-sink" && index($0,n){print $1}')
+  [[ $found == 0 ]] || sleep 0.5
+}
+master_ok() { api "$MASTER_IP" getStatusEx >/dev/null 2>&1; }
+grouped() { api "$MASTER_IP" multiroom:getSlaveList 2>/dev/null | grep -qwF -- "$SLAVE_IP"; }
+
+move_streams() {
+  local target=$1 ids=$2 id name
+  while read -r id _; do
+    [[ -n "$id" ]] || continue
+    name=$(pactl list sink-inputs | awk -v id="$id" '
+      $0 ~ "^Sink Input #"id"$" {f=1; next}
+      f && /^Sink Input #/ {exit}
+      f && /application.name|media.name/ {print}')
+    if [[ -n "$SKIP_STREAMS" ]] && grep -Eq "$SKIP_STREAMS" <<<"$name"; then continue; fi
+    pactl move-sink-input "$id" "$target" || true
+  done <<<"$ids"
+}
+
+cmd_on() {
+  local mode=${1:-$DEFAULT_MODE} wiim="" sonos="" sink cur ids
+  case "$mode" in wiim|sonos|all) ;; *) usage ;; esac
+  if [[ $mode != sonos ]]; then
+    [[ -n "$SINK_MATCH" ]] || { echo "Set SINK_MATCH in ~/.config/wiim-cast.conf" >&2; exit 1; }
+    wiim=$(wait_sink "$SINK_MATCH")
+    detect_master
+    master_ok || { echo "Master $MASTER_IP unreachable" >&2; exit 1; }
+    if [[ "$USE_SLAVE" == 1 ]] && ! grouped; then
+      api "$SLAVE_IP" "ConnectMasterAp:JoinGroupMaster:eth$MASTER_IP:wifi0.0.0.0" >/dev/null
+      sleep 2
+    fi
+  fi
+  if [[ $mode != wiim ]]; then sonos=$(wait_sink "$SONOS_MATCH"); fi
+
+  # Remember the pre-cast sink, but not when just switching between cast modes
+  cur=$(pactl get-default-sink)
+  if [[ "$cur" != raop_sink.* && "$cur" != "$COMBINED" ]]; then echo "$cur" > "$STATE"; fi
+
+  drop_combined
+  ids=$(pactl list short sink-inputs)
+  # Set volumes before any audio flows: an AirPlay sink at 100% is full volume
+  if [[ -n "$wiim" ]]; then
+    pactl set-sink-volume "$wiim" "${SINK_VOLUME}%"
+    [[ "$USE_SLAVE" == 1 && -n "$SLAVE_VOLUME" ]] && api "$SLAVE_IP" "setPlayerCmd:vol:$SLAVE_VOLUME" >/dev/null || true
+  fi
+  if [[ -n "$sonos" ]]; then pactl set-sink-volume "$sonos" "${SONOS_VOLUME}%"; fi
+
+  sink=${wiim:-$sonos}
+  if [[ $mode == all ]]; then
+    pactl load-module module-combine-sink sink_name="$COMBINED" \
+      sinks="$wiim,$sonos" latency_compensate=true >/dev/null
+    sink=$(wait_sink "$COMBINED")
+  fi
+  pactl set-default-sink "$sink"
+  move_streams "$sink" "$ids"
+  echo "Casting to $mode ($sink)"
+}
+
+cmd_off() {
+  local prev=""
+  drop_combined
+  [[ -f "$STATE" ]] && prev=$(<"$STATE")
+  if [[ -n "$prev" ]]; then
+    pactl set-default-sink "$prev"
+    move_streams "$prev" "$(pactl list short sink-inputs)"
+    rm -f "$STATE"
+    echo "Restored $prev"
+  else
+    echo "No saved sink"
+  fi
+  if [[ "${1:-}" == "--ungroup" ]]; then
+    detect_master
+    api "$MASTER_IP" multiroom:Ungroup >/dev/null && echo "Group dissolved"
+  fi
+}
+
+cmd_status() {
+  detect_master
+  echo "Default sink: $(pactl get-default-sink)"
+  echo "WiiM sink:    $(find_sink "$SINK_MATCH")"
+  echo "Sonos sink:   $(find_sink "$SONOS_MATCH")"
+  if [[ -z "$MASTER_IP" ]]; then echo "Master: not found"
+  elif master_ok; then echo "Master $MASTER_IP: reachable"; else echo "Master $MASTER_IP: UNREACHABLE"; fi
+  if [[ "$USE_SLAVE" != 1 ]]; then echo "Group: disabled"
+  elif grouped; then echo "Group: $SLAVE_IP is a slave"; else echo "Group: $SLAVE_IP not grouped"; fi
+}
+
+usage() { echo "Usage: wiim-cast {on [wiim|sonos|all]|off [--ungroup]|status}" >&2; exit 2; }
+
+case "${1:-}" in
+  on) shift; cmd_on "$@" ;;
+  off) shift; cmd_off "$@" ;;
+  status) cmd_status ;;
+  *) usage ;;
+esac

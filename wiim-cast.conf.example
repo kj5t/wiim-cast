@@ -1,0 +1,25 @@
+# Copy to ~/.config/wiim-cast.conf and edit. This file is sourced by bash.
+# Find your sink names with: pactl list short sinks | grep raop_sink
+
+# Start of the WiiM's AirPlay sink name. Leave off the IP address at the end.
+SINK_MATCH="raop_sink.Kitchen."
+SINK_VOLUME=40                  # percent, set each time casting starts
+
+# Start of the Sonos's AirPlay sink name.
+SONOS_MATCH="raop_sink.Sonos-"
+SONOS_VOLUME=20
+
+# Mode used by a plain "wiim-cast on": wiim, sonos or all
+DEFAULT_MODE=wiim
+
+# Optional second WiiM, grouped with the first over the WiiM HTTP API.
+# Give it a DHCP reservation, because this address is not auto-detected.
+#SLAVE_IP=192.0.2.11
+#SLAVE_VOLUME=30                # 0-100; unset = leave its volume alone
+#USE_SLAVE=0                    # keep SLAVE_IP set but skip grouping
+
+# Only used if the WiiM's IP can't be read from its sink name.
+#MASTER_IP=192.0.2.10
+
+# Streams whose application or media name matches this extended regex stay put.
+#SKIP_STREAMS="radio-loopback|Some App"
