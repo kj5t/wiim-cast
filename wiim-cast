@@ -25,6 +25,52 @@ STATE="${XDG_RUNTIME_DIR:-/tmp}/wiim-cast.prev-sink"
 
 api() { curl -sk --max-time 5 "https://$1/httpapi.asp?command=$2"; }
 find_sink() { [[ -n "$1" ]] || return 0; pactl list short sinks | awk -v m="$1" 'index($2,m){print $2; exit}'; }
+
+# PipeWire (seen in 1.6.12) removes an AirPlay sink when its connection breaks,
+# then ignores the speaker's announcements until PipeWire restarts. A separate
+# process has its own discovery state, so use one to bring back just that sink
+# without interrupting other audio.
+revive_sink() {  # name match
+  local unit="wiim-cast-$1" host=${2#raop_sink.} conf
+  conf="${XDG_RUNTIME_DIR:-/tmp}/$unit.conf"
+  cat >"$conf" <<EOF_CONF
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-raop-discover
+      args = { stream.rules = [
+          { matches = [ { raop.hostname = "~^$host.*" } ]
+            actions = { create-stream = { } } }
+      ] } }
+]
+EOF_CONF
+  systemctl --user stop "$unit" 2>/dev/null || true
+  systemd-run --user --quiet --collect --unit="$unit" \
+    -p BindsTo=pipewire.service -p After=pipewire.service \
+    pipewire -c "$conf"
+}
+ensure_sink() {  # name match
+  if [[ -z "$(find_sink "$2")" ]]; then
+    echo "No PipeWire sink for $1, rediscovering it..." >&2
+    revive_sink "$1" "$2" || true
+  fi
+  wait_sink "$2"
+}
+stop_revived() {
+  local n
+  for n in wiim sonos; do
+    systemctl --user stop "wiim-cast-$n" 2>/dev/null || true
+    rm -f "${XDG_RUNTIME_DIR:-/tmp}/wiim-cast-$n.conf"
+  done
+}
+
 wait_sink() {
   local s="" i
   for ((i=0; i<15; i++)); do
@@ -64,7 +110,7 @@ cmd_on() {
   case "$mode" in wiim|sonos|all) ;; *) usage ;; esac
   if [[ $mode != sonos ]]; then
     [[ -n "$SINK_MATCH" ]] || { echo "Set SINK_MATCH in ~/.config/wiim-cast.conf" >&2; exit 1; }
-    wiim=$(wait_sink "$SINK_MATCH")
+    wiim=$(ensure_sink wiim "$SINK_MATCH")
     detect_master
     master_ok || { echo "Master $MASTER_IP unreachable" >&2; exit 1; }
     if [[ "$USE_SLAVE" == 1 ]] && ! grouped; then
@@ -72,7 +118,7 @@ cmd_on() {
       sleep 2
     fi
   fi
-  if [[ $mode != wiim ]]; then sonos=$(wait_sink "$SONOS_MATCH"); fi
+  if [[ $mode != wiim ]]; then sonos=$(ensure_sink sonos "$SONOS_MATCH"); fi
 
   # Remember the pre-cast sink, but not when just switching between cast modes
   cur=$(pactl get-default-sink)
@@ -106,6 +152,7 @@ cmd_off() {
     pactl set-default-sink "$prev"
     move_streams "$prev" "$(pactl list short sink-inputs)"
     rm -f "$STATE"
+    stop_revived
     echo "Restored $prev"
   else
     echo "No saved sink"
